@@ -90,7 +90,7 @@ def get_filament_info(fid, spoolman_url):
                 return f"{vendor} {name} ({material})".strip()
         except Exception:
             pass
-    return f"ID {fid} (Desconocido)"
+    return "Desconocido"
 
 
 def parse_gcode(filepath):
