@@ -1,254 +1,184 @@
-#!/home/pi/Klipper-Spoolman-Sync/venv/bin/python3
 # -*- coding: utf-8 -*-
+"""Extra de Klipper: comprueba al arrancar que el filamento requerido por el
+G-code coincide con el carrete activo de la maquina (active_filament_id).
 
-"""Comprueba al arrancar que el filamento requerido por el G-code coincide
-con el carrete activo de la maquina (active_filament_id en Klipper/Spoolman).
+Se carga como extra desde klippy/extras/filament_check.py (symlink a este
+fichero del repo Klipper-Spoolman-Sync) con la seccion [filament_check] en
+printer.cfg. Registra el comando G-code CHECK_START_FILAMENT, que usa la macro
+_START_FILAMENT_CHECK al principio de START_PRINT (antes de _START_HOME).
 
-Se invoca desde la macro _START_FILAMENT_CHECK (antes de _START_HOME) mediante
-el shell command FILAMENT_CHECK. Si no coincide, avisa por consola/Telegram y
-dispara /printer/print/cancel; con cancel_early.py instalado, Klipper marca
-print_stats.state=cancelled de inmediato y START_PRINT se salta home, calor,
-purga y malla.
+- Si coincide: no imprime nada en consola; solo deja traza en klippy.log.
+- Si no coincide (o no hay carrete activo): llama directamente a la macro
+  _START_FILAMENT_MISMATCH, que avisa (consola/Telegram) y cancela con
+  CANCEL_PRINT de forma sincrona. No depende de klipper-cancel-early.
+- No usa HTTP ni requests: lee el G-code activo, save_variables de Klipper y la
+  cache local filament_cache.json.
 """
 
-import configparser
 import json
+import logging
 import os
 import re
-import sys
-import threading
-import time
 
-import requests
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
-CACHE_FILE = "filament_cache.json"
 ASSERT_RE = re.compile(r"\bASSERT_ACTIVE_FILAMENT\s+ID=(\d+)")
-HTTP_TIMEOUT = 5
+DEFAULT_GCODE_PATH = "/home/pi/printer_data/gcodes"
+DEFAULT_CACHE_FILE = os.path.join(
+    os.path.dirname(os.path.realpath(__file__)), "filament_cache.json"
+)
 
 
-def load_config():
-    config = configparser.ConfigParser()
-    config.read(CONFIG_PATH)
-    try:
-        spoolman_url = config.get("Spoolman", "SPOOLMAN_URL")
-        gcode_path = config.get(
-            "Klipper", "GCODE_PATH", fallback="/home/pi/printer_data/gcodes/"
+class FilamentCheck:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object("gcode")
+        self.gcode_path = os.path.expanduser(
+            config.get("gcode_path", DEFAULT_GCODE_PATH)
         )
-        moonraker_url = config.get("Moonraker", "MOONRAKER_URL", fallback=None)
-        if not moonraker_url:
-            moonraker_url = config.get(
-                "Moonraker", "MOONRAKER_BASE_URL", fallback="http://127.0.0.1:7125/"
-            )
-        return spoolman_url, gcode_path, moonraker_url
-    except Exception:
-        return None, "/home/pi/printer_data/gcodes/", "http://127.0.0.1:7125/"
+        self.cache_file = os.path.expanduser(
+            config.get("cache_file", DEFAULT_CACHE_FILE)
+        )
+        self.gcode.register_command(
+            "CHECK_START_FILAMENT",
+            self.cmd_CHECK_START_FILAMENT,
+            desc=self.cmd_CHECK_START_FILAMENT_help,
+        )
 
-
-def load_cache():
-    path = os.path.join(BASE_DIR, CACHE_FILE)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except Exception:
-            return {}
-    return {}
-
-
-def save_cache(cache):
-    path = os.path.join(BASE_DIR, CACHE_FILE)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cache, fh, ensure_ascii=False, indent=2)
-
-
-def get_filament_info(fid, spoolman_url):
-    cache = load_cache()
-    key = str(fid)
-    if key in cache:
-        data = cache[key]
-        return (
-            f"{data.get('vendor', '')} {data.get('name', '???')} "
-            f"({data.get('material', '???')})"
-        ).strip()
-
-    if spoolman_url:
-        try:
-            resp = requests.get(f"{spoolman_url}{fid}", timeout=3)
-            if resp.status_code == 200:
-                data = resp.json()
-                vendor = (data.get("vendor") or {}).get("name", "")
-                name = data.get("name", "???")
-                material = data.get("material", "???")
-                cache[key] = {
-                    "name": name,
-                    "material": material,
-                    "vendor": vendor,
-                }
-                save_cache(cache)
-                return f"{vendor} {name} ({material})".strip()
-        except Exception:
-            pass
-    return "Desconocido"
-
-
-def parse_gcode(filepath):
-    ids_unicos = []
-    secuencia = []
-    ultimo_id = None
-    with open(filepath, "r", encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
-            code = line.split(";", 1)[0]
-            match = ASSERT_RE.search(code)
-            if not match:
-                continue
-            fid = int(match.group(1))
-            if fid not in ids_unicos:
-                ids_unicos.append(fid)
-            if fid != ultimo_id:
-                secuencia.append(fid)
-                ultimo_id = fid
-    return ids_unicos, secuencia
-
-
-def get_machine_filament(moonraker_url):
-    base = moonraker_url.rstrip("/")
-    url = base + "/printer/objects/query?save_variables&print_stats"
-    resp = requests.get(url, timeout=HTTP_TIMEOUT)
-    resp.raise_for_status()
-    status = resp.json().get("result", {}).get("status", {})
-    variables = status.get("save_variables", {}).get("variables", {})
-
-    def as_int(key):
-        try:
-            return int(variables.get(key, 0) or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    return {
-        "active_filament_id": as_int("active_filament_id"),
-        "active_spool_id": as_int("active_spool_id"),
-        "active_spool_name": str(variables.get("active_spool_name", "") or ""),
-        "active_spool_material": str(
-            variables.get("active_spool_material", "") or ""
-        ),
-    }
-
-
-def cancel_print(moonraker_url):
-    base = moonraker_url.rstrip("/")
-    cancel_url = base + "/printer/print/cancel"
-
-    def _fire():
-        try:
-            requests.post(cancel_url, timeout=10)
-        except Exception:
-            pass
-
-    threading.Thread(target=_fire, daemon=True).start()
-
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
-        try:
-            resp = requests.get(
-                base + "/printer/objects/query?print_stats", timeout=0.5
-            )
-            state = (
-                resp.json()
-                .get("result", {})
-                .get("status", {})
-                .get("print_stats", {})
-                .get("state")
-            )
-            if state == "cancelled":
-                return True
-        except Exception:
-            pass
-        time.sleep(0.1)
-    return False
-
-
-def main():
-    if len(sys.argv) < 2:
-        print("Uso: filamentCheck.py <archivo.gcode>")
-        return 0
-
-    spoolman_url, gcode_path, moonraker_url = load_config()
-    filename = sys.argv[1].strip().strip('"')
-    filepath = (
-        filename if os.path.isabs(filename) else os.path.join(gcode_path, filename)
+    cmd_CHECK_START_FILAMENT_help = (
+        "Valida el primer filamento del G-code activo contra active_filament_id"
     )
-    if not os.path.exists(filepath):
-        print(f"❌ CHECK_FILAMENTO: no existe {filepath}")
-        return 0
 
-    ids, secuencia = parse_gcode(filepath)
-    if not ids:
-        print(
-            "⚠️ CHECK_FILAMENTO: el G-code no declara ASSERT_ACTIVE_FILAMENT; "
-            "no se puede validar el filamento."
+    def _filament_info(self, fid):
+        try:
+            with open(self.cache_file, "r", encoding="utf-8") as fh:
+                cache = json.load(fh)
+            data = cache.get(str(fid))
+            if data:
+                return (
+                    f"{data.get('vendor', '')} {data.get('name', '???')} "
+                    f"({data.get('material', '???')})"
+                ).strip()
+        except Exception:
+            pass
+        return "Desconocido"
+
+    @staticmethod
+    def _parse_gcode(filepath):
+        ids_unicos = []
+        secuencia = []
+        ultimo_id = None
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                code = line.split(";", 1)[0]
+                match = ASSERT_RE.search(code)
+                if not match:
+                    continue
+                fid = int(match.group(1))
+                if fid not in ids_unicos:
+                    ids_unicos.append(fid)
+                if fid != ultimo_id:
+                    secuencia.append(fid)
+                    ultimo_id = fid
+        return ids_unicos, secuencia
+
+    @staticmethod
+    def _quote(value):
+        text = str(value).replace('"', "'").replace("\r", " ").replace("\n", " ")
+        return f'"{text}"'
+
+    def cmd_CHECK_START_FILAMENT(self, gcmd):
+        eventtime = self.reactor.monotonic()
+        print_stats = self.printer.lookup_object("print_stats", None)
+        if print_stats is None:
+            logging.error("filament_check: print_stats no disponible")
+            return
+        filename = (print_stats.get_status(eventtime).get("filename") or "").strip()
+        if not filename:
+            logging.info("filament_check: sin archivo de impresion activo; no se valida")
+            return
+
+        filename = filename.strip('"')
+        filepath = (
+            filename
+            if os.path.isabs(filename)
+            else os.path.join(self.gcode_path, filename)
         )
-        return 0
+        if not os.path.exists(filepath):
+            logging.error("filament_check: no existe el G-code %s", filepath)
+            return
 
-    try:
-        maquina = get_machine_filament(moonraker_url)
-    except Exception as exc:
-        print(f"❌ CHECK_FILAMENTO: no pude consultar Moonraker: {exc}")
-        if cancel_print(moonraker_url):
-            print("🛑 Impresión cancelada antes de START_PRINT.")
-        return 0
+        try:
+            ids, secuencia = self._parse_gcode(filepath)
+        except Exception:
+            logging.exception("filament_check: no pude leer %s", filepath)
+            return
 
-    requerido = ids[0]
-    activo_id = maquina["active_filament_id"]
-    if activo_id > 0:
-        activo_txt = (
-            f"ID {activo_id} — {maquina['active_spool_material']} "
-            f"{maquina['active_spool_name']}"
+        if not ids:
+            logging.info(
+                "filament_check: %s sin ASSERT_ACTIVE_FILAMENT; no se valida",
+                filename,
+            )
+            return
+
+        save_vars = self.printer.lookup_object("save_variables", None)
+        if save_vars is None:
+            logging.error("filament_check: save_variables no disponible")
+            return
+        variables = save_vars.get_status(eventtime).get("variables", {})
+
+        def as_int(key):
+            try:
+                return int(variables.get(key, 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        requerido = ids[0]
+        activo_id = as_int("active_filament_id")
+        activo_info = (
+            f"{variables.get('active_spool_material', '')} "
+            f"{variables.get('active_spool_name', '')}"
         ).strip()
-    else:
-        activo_txt = "ninguno (sin carrete activo en Spoolman)"
-
-    info_requerido = get_filament_info(requerido, spoolman_url)
-    secuencia_txt = ", ".join(f"ID {i}" for i in ids)
-
-    if activo_id <= 0 or requerido != activo_id:
-        print(
-            "🚫 CHECK_FILAMENTO: el filamento requerido no coincide con el "
-            "carrete activo de la máquina."
+        if activo_id <= 0:
+            activo_info = "sin carrete activo"
+        requerido_info = self._filament_info(requerido)
+        secuencia_txt = ", ".join(f"ID {i}" for i in ids)
+        logging.info(
+            "filament_check: requerido=%d activo=%d secuencia=%s",
+            requerido,
+            activo_id,
+            secuencia_txt,
         )
-        print(f"   Requerido: ID {requerido} ({info_requerido})")
-        print(f"   Activo:    {activo_txt}")
-        print(f"   Filamentos en el G-code: {secuencia_txt}")
-        if len(secuencia) > 1:
-            print(f"   Cambios de filamento previstos: {len(secuencia) - 1}")
-        print(
-            "   Activa el carrete correcto en Spoolman/Mainsail y vuelve a "
-            "lanzar la impresión."
-        )
-        if cancel_print(moonraker_url):
-            print(
-                "🛑 Impresión cancelada antes de START_PRINT, sin hacer home "
-                "ni calentar."
+
+        if activo_id <= 0 or requerido != activo_id:
+            logging.info(
+                "filament_check: conflicto requerido=%d activo=%d; llamando a "
+                "_START_FILAMENT_MISMATCH",
+                requerido,
+                activo_id,
             )
-        else:
-            print(
-                "⚠️ No se pudo confirmar la cancelación temprana "
-                "(¿falta klipper-cancel-early?)."
+            script = (
+                "_START_FILAMENT_MISMATCH "
+                f"REQUIRED={requerido} "
+                f"ACTIVE={activo_id} "
+                f"REQUIRED_INFO={self._quote(requerido_info)} "
+                f"ACTIVE_INFO={self._quote(activo_info)}"
             )
-        return 0
+            try:
+                self.gcode.run_script_from_command(script)
+            except Exception:
+                logging.exception(
+                    "filament_check: fallo ejecutando _START_FILAMENT_MISMATCH"
+                )
+                self.gcode.run_script_from_command("CANCEL_PRINT")
+            return
 
-    print(
-        f"✅ CHECK_FILAMENTO: ID {requerido} ({info_requerido}) coincide con "
-        f"el carrete activo ({activo_txt})."
-    )
-    if len(ids) > 1:
-        print(
-            f"ℹ️ El G-code requiere {len(ids)} filamentos: {secuencia_txt}; "
-            f"cambios previstos: {len(secuencia) - 1}"
+        logging.info(
+            "filament_check: ID %d (%s) coincide con el carrete activo (%s)",
+            requerido,
+            requerido_info,
+            activo_info,
         )
-    return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def load_config(config):
+    return FilamentCheck(config)
