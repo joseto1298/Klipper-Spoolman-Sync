@@ -54,14 +54,14 @@ SPOOLMAN_URL = http://<IP_SPOOLMAN>:<PUERTO>/api/v1/filament/
 GCODE_PATH = /home/pi/printer_data/gcodes/
 
 [Moonraker]
-MOONRAKER_BASE_URL = http://<IP_MOONRAKER>:<PUERTO>/
+MOONRAKER_URL = http://<IP_MOONRAKER>:<PUERTO>/
 ```
 
 | Sección | Clave | Descripción |
 | :--- | :--- | :--- |
 | `[Spoolman]` | `SPOOLMAN_URL` | URL base de la API de Spoolman para filamentos. **Asegúrate de que termina en `/filament/`**. |
 | `[Klipper]` | `GCODE_PATH` | Ruta absoluta donde Klipper guarda los archivos G-code. |
-| `[Moonraker]` | `MOONRAKER_BASE_URL` | URL base de la API de Moonraker. **Asegúrate de que termina en `/`**. |
+| `[Moonraker]` | `MOONRAKER_URL` | URL base de la API de Moonraker. **Asegúrate de que termina en `/`**. (También se acepta `MOONRAKER_BASE_URL` como alias). |
 
 ### 4. Macros de Klipper y shell_command (`klipper_macros-shell_command.cfg`)
 
@@ -73,11 +73,13 @@ Este archivo contiene las siguientes macros:
 | :--- | :--- |
 | `_FILAMENT_INFO` | Macro que recibe la información del filamento (ID, Nombre, Material) desde `filamentNotice.py`. **Aquí es donde puedes añadir lógica personalizada**, como enviar notificaciones a Telegram o Discord, o actualizar una pantalla. |
 | `_FILAMENT_LIST` | Macro que ejecuta el shell_command `FILAMENT_LIST` mandado los datos necesarios. |
+| `_START_FILAMENT_CHECK` | Macro que ejecuta `FILAMENT_CHECK` al principio de `START_PRINT` para comparar el filamento requerido con el carrete activo. |
 | `CLEAR_FILAMENT_CACHE` | Macro que ejecuta el shell_command `CLEAR_FILAMENT_CACHE` para limpiar la caché de filamentos. |
 
 | shell_command | Descripción |
 | :--- | :--- |
 | `FILAMENT_LIST` | Ejecuta el script filamentList.py para analizar el G-code en busca de IDs de filamento. |
+| `FILAMENT_CHECK` | Ejecuta `filamentCheck.py` para comprobar antes de `START_PRINT` que el primer ID requerido coincide con `active_filament_id`; si no, avisa y cancela. |
 | `FILAMENT_NOTICE` | Ejecuta el script filamentNotice.py para consultar un ID de filamento y enviar la info a Klipper. |
 | `CLEAR_FILAMENT_CACHE` | Ejecuta el script clearCache.py para eliminar la caché de filamentos. |
 
@@ -125,6 +127,26 @@ _FILAMENT_LIST
 
 El script `filamentList.py` analizará el G-code y mostrará en la consola de Klipper la lista de filamentos requeridos, consultando sus nombres y materiales en Spoolman.
 
+
+### 1b. Comprobar el filamento antes de `START_PRINT`
+
+`_START_FILAMENT_CHECK` debe llamarse al principio de `START_PRINT`, después de `_START_VALIDATE` (sensor/boquilla) y antes de `_START_HOME` (home, calor, purga y malla):
+
+```gcode
+_START_VALIDATE NOZZLE={gcode_nozzle}
+_START_FILAMENT_CHECK
+_START_HOME BEDTEMP={bed_temperature} NOZZLETEMP={nozzle_temperature}
+```
+
+`filamentCheck.py`:
+
+1. Lee el G-code activo y extrae el **primer** `ASSERT_ACTIVE_FILAMENT ID=...` y la secuencia completa de filamentos.
+2. Consulta `save_variables` en Moonraker para obtener `active_filament_id`, `active_spool_id`, nombre y material del carrete activo.
+3. Si el primer ID requerido coincide, informa y deja continuar. Si no coincide (o no hay carrete activo), imprime requerido vs activo y dispara `/printer/print/cancel`.
+4. Con `klipper-cancel-early` instalado, `print_stats.state` pasa a `cancelled` de inmediato, así que `START_PRINT` se salta home, calor, purga y malla. Sin ese extra, la cancelación esperaría al final de `START_PRINT`.
+5. En impresiones multifilamento valida el primero al arrancar; los cambios posteriores siguen cubiertos por `ASSERT_ACTIVE_FILAMENT`.
+
+Si el G-code no contiene `ASSERT_ACTIVE_FILAMENT`, avisa pero no bloquea la impresión.
 
 ### 2. Notificar un Cambio de Filamento
 
@@ -225,3 +247,13 @@ Siéntete libre de abrir *issues* o enviar *pull requests* para mejorar la funci
 ## Licencia
 
 MIT License
+
+
+## Scripts incluidos
+
+| Script | Función |
+| :--- | :--- |
+| `filamentList.py` | Lista los filamentos requeridos por el G-code (`ASSERT_ACTIVE_FILAMENT`). |
+| `filamentCheck.py` | Comprueba al inicio que el primer filamento requerido coincide con el carrete activo; si no, avisa y cancela. |
+| `filamentNotice.py` | Consulta Spoolman y envía `_FILAMENT_INFO` a Klipper vía Moonraker. |
+| `clearCache.py` | Borra `filament_cache.json`. |
